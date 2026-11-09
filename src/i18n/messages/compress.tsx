@@ -89,6 +89,7 @@ export default defineMessages({
       loadingEngine: 'Loading PDF engine...',
       subsettingFonts: 'Subsetting fonts...',
       optimizing: 'Optimizing structure...',
+      checkingText: 'Checking text is unchanged...',
     },
   },
   ko: {
@@ -176,6 +177,7 @@ export default defineMessages({
       loadingEngine: 'PDF 엔진 불러오는 중...',
       subsettingFonts: '글꼴 서브셋 처리 중...',
       optimizing: '구조 최적화 중...',
+      checkingText: '글자가 그대로인지 확인 중...',
     },
   },
   es: {
@@ -263,6 +265,7 @@ export default defineMessages({
       loadingEngine: 'Cargando motor PDF...',
       subsettingFonts: 'Creando subconjuntos de fuentes...',
       optimizing: 'Optimizando estructura...',
+      checkingText: 'Comprobando que el texto no cambió...',
     },
   },
 })

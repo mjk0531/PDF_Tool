@@ -3,11 +3,18 @@
  *
  * The default `compressPdf` runs a two-phase pipeline:
  *   Phase 1 — image recompression (pdf-lib + canvas)
- *      Re-encode every embedded raster (JPEG / FlateDecode-PNG) as smaller
- *      JPEGs, optionally downsampled. Text, fonts, and vectors are untouched.
+ *      Re-encode embedded RGB / gray rasters (JPEG / FlateDecode-PNG) as
+ *      smaller JPEGs, optionally downsampled. Only the stored base samples are
+ *      re-encoded; the image keeps its other keys — SMask / Mask (a seal's
+ *      transparency), ICC colour space, … Images we can't re-encode without a
+ *      visible change (CMYK and other colour spaces, colour-key masks, /Decode
+ *      arrays) are left as they are. Text, fonts, and vectors are untouched.
  *   Phase 2 — MuPDF structural pass (lazy-loaded WASM)
- *      Subset fonts, garbage-collect with deduplication, clean & sanitize
- *      content streams, repack object streams.
+ *      Subset fonts, garbage-collect with deduplication, repack object
+ *      streams. Content-stream clean/sanitize is tried on a fresh copy and kept
+ *      only when every page's text still matches the original — on some PDFs
+ *      it wipes all text. If even the plain save changes text, the original
+ *      file is returned.
  *
  * For files where phase 1 + 2 still can't shrink things meaningfully (e.g.
  * already-optimal PDFs dominated by signature data), `forceCompressPdf`
@@ -23,12 +30,15 @@
 
 import {
   PDFArray,
+  PDFBool,
   PDFDict,
   PDFDocument,
   PDFName,
   PDFNumber,
+  type PDFObject,
   PDFRawStream,
-  type PDFRef,
+  PDFRef,
+  PDFStream,
 } from 'pdf-lib'
 import { loadPdfJs } from './pdfOps'
 import { pick } from '../i18n'
@@ -136,7 +146,13 @@ export async function compressPdf(
 
   let finalBytes: Uint8Array
   try {
-    finalBytes = await runMupdfPass(phase1.bytes, onProgress)
+    const pass = await runMupdfPass(inputBytes, phase1.bytes, onProgress)
+    finalBytes = pass.bytes
+    if (pass.keptOriginal) {
+      // Output is the untouched original — none of phase 1's replacements made it.
+      phase1.stats.imagesReplaced = 0
+      phase1.stats.bytesSaved = 0
+    }
   } catch {
     // mupdf failed — fall back to the phase-1 result so users still get something
     finalBytes = phase1.bytes
@@ -235,18 +251,23 @@ async function recompressEmbeddedImages(
     const { ref, stream } = candidates[i]
     onProgress?.(i, candidates.length)
     try {
-      const rep = await recompressOneImage(stream, options, stats)
+      const rep = await recompressOneImage(pdf, stream, options, stats)
       if (rep) {
-        const newDict = pdf.context.obj({
-          Type: 'XObject',
-          Subtype: 'Image',
-          Width: rep.width,
-          Height: rep.height,
-          ColorSpace: 'DeviceRGB',
-          BitsPerComponent: 8,
-          Filter: 'DCTDecode',
-          Length: rep.bytes.byteLength,
-        })
+        // Rewrite only the encoding keys. Everything else stays on the image —
+        // above all SMask / Mask: Hangul PDFs draw a seal (직인) as an image
+        // with a /Mask stencil, and dropping it turns the seal into an opaque
+        // box over the text. The mask's resolution may differ from the new
+        // one (the spec maps both onto the image's unit square); /Matte masks
+        // are the exception, and those images keep their size.
+        const newDict = stream.dict.clone(pdf.context)
+        newDict.delete(PDFName.of('DecodeParms'))
+        newDict.delete(PDFName.of('Decode'))
+        newDict.set(PDFName.of('Width'), PDFNumber.of(rep.width))
+        newDict.set(PDFName.of('Height'), PDFNumber.of(rep.height))
+        newDict.set(PDFName.of('ColorSpace'), rep.colorSpace)
+        newDict.set(PDFName.of('BitsPerComponent'), PDFNumber.of(8))
+        newDict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'))
+        newDict.set(PDFName.of('Length'), PDFNumber.of(rep.bytes.byteLength))
         pdf.context.assign(ref, PDFRawStream.of(newDict, rep.bytes))
         stats.imagesReplaced += 1
         stats.bytesSaved += stream.contents.byteLength - rep.bytes.byteLength
@@ -261,32 +282,151 @@ async function recompressEmbeddedImages(
 }
 
 async function recompressOneImage(
+  pdf: PDFDocument,
   stream: PDFRawStream,
   options: RecompressOptions,
   stats: ImageRecompressStats,
-): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
+): Promise<{ bytes: Uint8Array; width: number; height: number; colorSpace: PDFObject } | null> {
   const filterKind = imageFilterKind(stream.dict)
+  const plan = filterKind === 'other' ? null : planImage(pdf, stream, filterKind)
+  if (!plan) {
+    stats.otherSkipped += 1
+    return null
+  }
 
+  // Both decoders return the stored base samples — never composited with the
+  // image's SMask / Mask (those stay on the image and the viewer applies them,
+  // so baking them in would apply alpha / Matte twice and wash colours out).
   let pixels: ImageData | null = null
   if (filterKind === 'jpeg') {
     stats.jpegHandled += 1
     pixels = await decodeJpegImage(stream)
-  } else if (filterKind === 'flate') {
-    stats.flateHandled += 1
-    pixels = await decodeFlateImage(stream)
   } else {
-    stats.otherSkipped += 1
-    return null
+    stats.flateHandled += 1
+    pixels = await decodeFlateImage(stream, plan.channels)
   }
   if (!pixels) return null
+  // Browsers apply a JPEG's EXIF rotation (PDF viewers don't); a 90°-rotated
+  // decode no longer fits the image's unit square.
+  if (pixels.width !== numberOf(stream.dict, 'Width') || pixels.height !== numberOf(stream.dict, 'Height')) {
+    return null
+  }
 
-  const [targetW, targetH] = clampDimensions(pixels.width, pixels.height, options.maxImagePx)
+  const [targetW, targetH] = plan.keepSize
+    ? [pixels.width, pixels.height]
+    : clampDimensions(pixels.width, pixels.height, options.maxImagePx)
   const canvas = drawPixelsScaled(pixels, targetW, targetH)
   const newBytes = new Uint8Array(await canvasToJpegArrayBuffer(canvas, options.imageQuality))
 
   // Only replace if we actually saved bytes
   if (newBytes.byteLength >= stream.contents.byteLength) return null
-  return { bytes: newBytes, width: targetW, height: targetH }
+  return { bytes: newBytes, width: targetW, height: targetH, colorSpace: plan.colorSpace }
+}
+
+interface ImagePlan {
+  /** Colour components of the stored samples (1 = gray, 3 = RGB). */
+  channels: 1 | 3
+  /** /ColorSpace for the re-encoded (always 3-component) JPEG. */
+  colorSpace: PDFObject
+  /** Re-encode at the original size (SMask with /Matte must match the image). */
+  keepSize: boolean
+}
+
+/**
+ * Decide whether an image can be re-encoded as an RGB JPEG without a visible
+ * change, and with which colour space. `null` = leave the image as it is.
+ */
+function planImage(pdf: PDFDocument, stream: PDFRawStream, kind: 'jpeg' | 'flate'): ImagePlan | null {
+  const d = stream.dict
+  // Stencil masks are 1-bit masks, not pictures.
+  if (d.get(PDFName.of('ImageMask')) === PDFBool.True) return null
+  // Colour-key mask (/Mask [min max …]): transparency hangs on exact sample
+  // values, which a lossy re-encode shifts.
+  if (d.lookup(PDFName.of('Mask')) instanceof PDFArray) return null
+  // Browser decoders ignore /Decode (inverted samples, …).
+  if (!isDefaultDecode(d.lookup(PDFName.of('Decode')))) return null
+  const bpc = numberOf(d, 'BitsPerComponent')
+  if (bpc !== undefined && bpc !== 8) return null
+
+  const color = imageColor(pdf, d.get(PDFName.of('ColorSpace')), kind)
+  if (!color) return null
+
+  if (kind === 'jpeg') {
+    // /ColorTransform overrides the JPEG's own YCbCr flag; browsers don't know it.
+    const dp = d.lookup(PDFName.of('DecodeParms'))
+    if (dp instanceof PDFDict && dp.has(PDFName.of('ColorTransform'))) return null
+    // The JPEG itself must carry what the dict says (a CMYK JPEG mislabelled
+    // as RGB would still be converted by the browser).
+    if (jpegComponents(stream.contents) !== color.channels) return null
+  }
+
+  const smask = d.lookup(PDFName.of('SMask'))
+  const keepSize = smask instanceof PDFStream && smask.dict.has(PDFName.of('Matte'))
+  // /Matte holds one value per colour component; a gray image's single value
+  // wouldn't fit the RGB JPEG it becomes.
+  if (keepSize && color.channels !== 3) return null
+  return { ...color, keepSize }
+}
+
+/**
+ * RGB and gray images only. CMYK, Lab, Indexed, Separation, DeviceN … would
+ * shift colour when converted to RGB, so they are skipped. An ICC-profiled RGB
+ * image keeps its ICCBased colour space (the samples are the same, only
+ * re-encoded). Gray is drawn as R=G=B, which DeviceRGB renders identically to
+ * DeviceGray; a gray ICC profile has no such RGB twin, so it's skipped.
+ */
+function imageColor(
+  pdf: PDFDocument,
+  raw: PDFObject | undefined,
+  kind: 'jpeg' | 'flate',
+): Pick<ImagePlan, 'channels' | 'colorSpace'> | null {
+  const cs = raw instanceof PDFRef ? pdf.context.lookup(raw) : raw
+  if (cs === PDFName.of('DeviceRGB')) return { channels: 3, colorSpace: PDFName.of('DeviceRGB') }
+  if (cs === PDFName.of('DeviceGray')) return { channels: 1, colorSpace: PDFName.of('DeviceRGB') }
+  // Flate images: device RGB / gray only (the decoder handles nothing else).
+  if (kind !== 'jpeg' || !raw || !(cs instanceof PDFArray) || cs.size() < 2) return null
+  const family = cs.lookup(0)
+  if (family === PDFName.of('ICCBased')) {
+    const profile = cs.lookup(1)
+    if (profile instanceof PDFStream && numberOf(profile.dict, 'N') === 3) {
+      return { channels: 3, colorSpace: raw }
+    }
+  }
+  if (family === PDFName.of('CalRGB')) return { channels: 3, colorSpace: raw }
+  return null
+}
+
+function isDefaultDecode(decode: PDFObject | undefined): boolean {
+  if (!decode) return true
+  if (!(decode instanceof PDFArray)) return false
+  for (let i = 0; i < decode.size(); i++) {
+    const v = decode.lookup(i)
+    if (!(v instanceof PDFNumber) || v.asNumber() !== (i % 2 === 0 ? 0 : 1)) return false
+  }
+  return true
+}
+
+/** Colour components declared in a JPEG's SOFn header (0 = not found). */
+function jpegComponents(b: Uint8Array): number {
+  if (b[0] !== 0xff || b[1] !== 0xd8) return 0
+  let i = 2
+  while (i + 3 < b.length) {
+    if (b[i] !== 0xff) return 0
+    const marker = b[i + 1]
+    if (marker === 0xff) {
+      i += 1 // fill byte
+      continue
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      i += 2 // standalone markers
+      continue
+    }
+    if (marker === 0xd9 || marker === 0xda) return 0 // EOI / SOS before any SOF
+    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc
+    if (isSof) return i + 9 < b.length ? b[i + 9] : 0
+    i += 2 + ((b[i + 2] << 8) | b[i + 3])
+  }
+  return 0
 }
 
 function imageFilterKind(dict: PDFDict): 'jpeg' | 'flate' | 'other' {
@@ -302,7 +442,9 @@ async function decodeJpegImage(stream: PDFRawStream): Promise<ImageData | null> 
   const blob = new Blob([copyBuffer(stream.contents)], { type: 'image/jpeg' })
   let bitmap: ImageBitmap
   try {
-    bitmap = await createImageBitmap(blob)
+    // Raw samples, as a PDF viewer reads them: no embedded-ICC conversion to
+    // sRGB (the PDF's /ColorSpace governs).
+    bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' })
   } catch {
     return null
   }
@@ -312,7 +454,7 @@ async function decodeJpegImage(stream: PDFRawStream): Promise<ImageData | null> 
   return canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
 }
 
-async function decodeFlateImage(stream: PDFRawStream): Promise<ImageData | null> {
+async function decodeFlateImage(stream: PDFRawStream, channels: 1 | 3): Promise<ImageData | null> {
   const d = stream.dict
   const width = numberOf(d, 'Width')
   const height = numberOf(d, 'Height')
@@ -320,12 +462,6 @@ async function decodeFlateImage(stream: PDFRawStream): Promise<ImageData | null>
 
   const bpc = numberOf(d, 'BitsPerComponent') ?? 8
   if (bpc !== 8) return null
-
-  const cs = d.get(PDFName.of('ColorSpace'))
-  let channels = 0
-  if (cs === PDFName.of('DeviceRGB')) channels = 3
-  else if (cs === PDFName.of('DeviceGray')) channels = 1
-  else return null
 
   let raw: Uint8Array
   try {
@@ -434,47 +570,114 @@ function reversePngPredictor(
  * Phase 2 — MuPDF structural pass
  * =========================================================== */
 
-async function runMupdfPass(bytes: Uint8Array, onProgress?: ProgressFn): Promise<Uint8Array> {
+type Mupdf = typeof import('mupdf')
+
+/**
+ * MuPDF write options. Keys are MuPDF's own option names (the JS binding
+ * passes them through as `key=value`; unknown keys are silently ignored).
+ */
+const MUPDF_SAVE_OPTIONS = {
+  compress: true,
+  'compress-images': true,
+  'compress-fonts': true,
+  // Strongest GC mode — removes unreferenced objects AND merges identical
+  // streams (sweeps up streams orphaned in phase 1).
+  garbage: 'deduplicate',
+  objstms: true,
+}
+
+/**
+ * Content-stream clean + sanitize. Smaller output on most files, but on some
+ * (e.g. a PMS manual exported from Hangul) it removes every character from
+ * the page, so it only ever runs on a throwaway copy and is checked.
+ */
+const MUPDF_CLEAN_OPTIONS = { ...MUPDF_SAVE_OPTIONS, clean: true, sanitize: true }
+
+/**
+ * Structural pass. `original` is the user's file — the text reference, and
+ * what we hand back when MuPDF can't save without changing text.
+ */
+async function runMupdfPass(
+  original: Uint8Array,
+  bytes: Uint8Array,
+  onProgress?: ProgressFn,
+): Promise<{ bytes: Uint8Array; keptOriginal: boolean }> {
   const msg = pick(compressMessages).progress
   onProgress?.(msg.loadingEngine)
   const mupdf = await getMupdf()
 
-  const doc = mupdf.PDFDocument.openDocument(bytes, 'application/pdf') as InstanceType<
-    typeof mupdf.PDFDocument
-  >
-  try {
-    onProgress?.(msg.subsettingFonts)
-    try {
-      doc.subsetFonts()
-    } catch {
-      // Some PDFs have encrypted streams or unusual fonts that trip subsetFonts.
-      // Carry on with the structural save.
-    }
+  onProgress?.(msg.checkingText)
+  const reference = pageTexts(mupdf, original)
 
-    onProgress?.(msg.optimizing)
-    const buf = doc.saveToBuffer({
-      compress: true,
-      compressImages: true,
-      compressFonts: true,
-      // Strongest GC mode — removes unreferenced objects AND merges identical
-      // streams (sweeps up the alpha companions we orphaned in phase 1).
-      garbage: 'deduplicate',
-      cleanContentStreams: true,
-      sanitize: true,
-      decompress: false,
-      pretty: false,
-      ascii: false,
-      linearize: false,
-      continueOnError: true,
-    })
-    return buf.asUint8Array()
-  } finally {
-    try {
-      doc.destroy()
-    } catch {
-      // ignore
+  onProgress?.(msg.subsettingFonts)
+  const plain = mupdfSave(mupdf, bytes, MUPDF_SAVE_OPTIONS, true)
+  onProgress?.(msg.checkingText)
+  if (!sameTexts(pageTexts(mupdf, plain), reference)) return { bytes: original, keptOriginal: true }
+
+  // Clean on a freshly opened copy: cleaning rewrites the open document's
+  // content streams, so a failed attempt can't be undone on the same doc.
+  onProgress?.(msg.optimizing)
+  try {
+    const cleaned = mupdfSave(mupdf, plain, MUPDF_CLEAN_OPTIONS, false)
+    if (cleaned.byteLength < plain.byteLength) {
+      onProgress?.(msg.checkingText)
+      if (sameTexts(pageTexts(mupdf, cleaned), reference)) return { bytes: cleaned, keptOriginal: false }
     }
+  } catch {
+    // keep the plain save
   }
+  return { bytes: plain, keptOriginal: false }
+}
+
+/** Open `bytes` in MuPDF, optionally subset fonts, save with `options`. */
+function mupdfSave(mupdf: Mupdf, bytes: Uint8Array, options: Record<string, unknown>, subset: boolean): Uint8Array {
+  const doc = mupdf.PDFDocument.openDocument(bytes, 'application/pdf') as InstanceType<Mupdf['PDFDocument']>
+  try {
+    if (subset) {
+      try {
+        doc.subsetFonts()
+      } catch {
+        // Some PDFs have encrypted streams or unusual fonts that trip subsetFonts.
+        // Carry on with the structural save.
+      }
+    }
+    const buf = doc.saveToBuffer(options)
+    try {
+      // asUint8Array() is a view into WASM memory — copy it out before the
+      // buffer is freed or the heap grows.
+      return buf.asUint8Array().slice()
+    } finally {
+      buf.destroy()
+    }
+  } finally {
+    doc.destroy()
+  }
+}
+
+/** Extracted text of every page, as MuPDF reads it. */
+function pageTexts(mupdf: Mupdf, bytes: Uint8Array): string[] {
+  const doc = mupdf.Document.openDocument(bytes, 'application/pdf')
+  try {
+    const texts: string[] = []
+    const n = doc.countPages()
+    for (let i = 0; i < n; i++) {
+      const page = doc.loadPage(i)
+      try {
+        const text = page.toStructuredText()
+        texts.push(text.asText())
+        text.destroy()
+      } finally {
+        page.destroy()
+      }
+    }
+    return texts
+  } finally {
+    doc.destroy()
+  }
+}
+
+function sameTexts(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((t, i) => t === b[i])
 }
 
 /* ===========================================================
@@ -650,6 +853,6 @@ async function canvasToJpegArrayBuffer(canvas: HTMLCanvasElement, quality: numbe
 }
 
 function numberOf(dict: PDFDict, key: string): number | undefined {
-  const v = dict.get(PDFName.of(key))
+  const v = dict.lookup(PDFName.of(key))
   return v instanceof PDFNumber ? v.asNumber() : undefined
 }
