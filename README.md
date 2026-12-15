@@ -49,7 +49,7 @@ Translations live in `src/i18n/messages/`. Each file declares `en`, `ko` and `es
 
 ## Tech
 
-Vite + React + TypeScript · Tailwind CSS · pdf.js · pdf-lib · docx · SheetJS · pptxgenjs · tesseract.js · JSZip · lucide-react
+Vite + React + TypeScript · Tailwind CSS · pdf.js · pdf-lib · MuPDF (WASM) · docx · SheetJS · pptxgenjs · tesseract.js · JSZip · lucide-react · Pretendard
 
 ## Privacy
 
@@ -70,4 +70,25 @@ To enable: in repo Settings → Pages → Source, choose **GitHub Actions**.
 
 ## License
 
-MIT
+GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later). See [LICENSE](LICENSE).
+
+Compress PDF and Edit PDF's text removal run on [MuPDF](https://mupdf.com), which is AGPL-3.0-or-later, so the app as a whole is distributed under the same terms. If you modify it and distribute it or offer it as a service, you must publish your modified source under the same license.
+
+### Open-source components
+
+| Component | License | Used for |
+|---|---|---|
+| [MuPDF](https://mupdf.com) (`mupdf`) | AGPL-3.0-or-later | Compress PDF (font subsetting, clean re-save), Edit PDF (removing original text) |
+| [pdf.js](https://mozilla.github.io/pdf.js/) (`pdfjs-dist`) | Apache-2.0 | Rendering pages, reading text |
+| [pdf-lib](https://pdf-lib.js.org) + `@pdf-lib/fontkit` | MIT | Building and editing PDFs, embedding fonts |
+| [docx](https://docx.js.org) | MIT | PDF to Word |
+| [SheetJS](https://sheetjs.com) (`xlsx`) | Apache-2.0 | PDF to Excel |
+| [PptxGenJS](https://gitbrent.github.io/PptxGenJS/) | MIT | PDF to PowerPoint |
+| [Tesseract.js](https://tesseract.projectnaptha.com) | Apache-2.0 | OCR (the engine and language data are downloaded from jsDelivr at run time) |
+| [JSZip](https://stuk.github.io/jszip/) | MIT or GPL-3.0 (used under MIT) | ZIP downloads |
+| [React](https://react.dev) | MIT | UI |
+| [Lucide](https://lucide.dev) (`lucide-react`) | ISC | Icons |
+| [Tailwind CSS](https://tailwindcss.com) | MIT | Styles |
+| [Pretendard](https://github.com/orioncactus/pretendard) | SIL OFL 1.1 | Font for Edit PDF, on screen and in saved PDFs |
+
+The full license texts ship with every build: `npm run build` writes `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt` into `dist/` (live: [THIRD-PARTY-LICENSES.txt](https://mjk0531.github.io/PDF_Tool/THIRD-PARTY-LICENSES.txt)). The second file lists every npm package whose code or files end up in the build, smaller dependencies included, each with the license file it publishes. It is generated from the bundle by `vite-plugin-licenses.ts`, and the build fails if a package has no license text; `licenses/` holds the texts for the two packages that ship none.

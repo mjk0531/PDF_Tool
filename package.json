@@ -2,6 +2,7 @@
   "name": "pdf-tool",
   "private": true,
   "version": "1.0.0",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "homepage": "https://mjk0531.github.io/PDF_Tool/",
   "scripts": {
